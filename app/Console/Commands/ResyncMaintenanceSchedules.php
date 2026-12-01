@@ -17,10 +17,11 @@ use Illuminate\Console\Command;
  *     kept its schedule row and went on alerting. King Pin Greasing and Fuel
  *     Filter (Large) on the HYUNDAI PORTERs are the live example.
  *
- *  2. The next due reading was rounded to the following multiple of the
+ *  2. The next due reading was taken as the following multiple of the
  *     interval instead of a full interval later, so a service done shortly
  *     before the mark was due again almost immediately - 14,840 KM serviced,
- *     due again at 15,000.
+ *     due again at 15,000. It is now the service reading plus the interval,
+ *     so that becomes 19,840 - the same figure the edit screen previews.
  *
  * Run with --dry-run first to see what it would do.
  *

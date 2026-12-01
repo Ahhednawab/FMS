@@ -36,41 +36,33 @@ class VehicleMaintenanceScheduleService
     }
 
     /**
-     * Agla due reading: pehle poora interval, phir agla round number.
+     * Agla due reading: service ki reading plus poora interval. Bas.
      *
-     * Due readings round hi rehti hain (5,000 / 10,000 / 15,000 …) — lekin
-     * sirf agla multiple lena ghalat tha. Agar service due se thora pehle ho
-     * jaye, to agla multiple foran saamne hota hai: 14,840 par service hui to
-     * 15,000 agla due ban jata tha, yani 160 KM baad hi alert dobara. Client
-     * ki shikayat "maintenance kar di, alert phir bhi aa raha hai" yahi thi.
+     * 14,840 par service hui aur interval 5,000 hai to agla due 19,840 — na
+     * ek KM pehle, na ek KM baad.
      *
-     * Ab reference mein poora interval jorte hain, phir use agle 1,000 par gol
-     * karte hain: 14,840 + 5,000 = 19,840 → 20,000.
+     * Pehle yahan interval ka agla multiple liya jata tha, aur wahi client ki
+     * shikayat ki jar thi: 14,840 par service hone ke baad agla due 15,000 ban
+     * jata tha, yani 160 KM baad hi alert dobara aa jata. "Maintenance kar di,
+     * alert phir bhi aa raha hai" — yeh wahi masla tha.
      *
-     * Gol karne ke liye 1,000 liya hai, interval ka multiple nahi. Interval ke
-     * multiple par gol karna bare intervals ke liye khatarnak hai: Power
-     * Steering Oil ka interval 50,000 hai, to 27,293 par service ke baad
-     * 77,293 banta hai aur 50,000 ke multiple par gol karne se 100,000 ban
-     * jata — yani service 22,707 KM der se. 1,000 par gol karne se reading
-     * saaf bhi rehti hai aur kabhi 999 KM se zyada aage nahi jati.
+     * Us ke baad maine kuch arsa reading ko agle 1,000 par gol kiya, taake
+     * numbers saaf dikhein (19,840 → 20,000). Woh hata diya gaya hai. Gol
+     * karne se service 999 KM tak der ho sakti thi, aur edit screen par jo
+     * reading dikhti hai us se bhi farq aa jata tha. Saaf dikhna us ke qabil
+     * nahi.
      *
-     * Jahan interval khud 1,000 se chhota ho wahan gol bilkul nahi karte.
+     * Jo reading yahan se nikalti hai, wahi edit screen ke "Predictive
+     * Maintenance Schedule" panel mein dikhti hai. Dono ko hamesha barabar
+     * rehna chahiye.
      */
-    public const DUE_ROUNDING_KM = 1000;
-
     public function nextDueFrom(int $reference, int $interval): int
     {
         if ($interval <= 0) {
             return $reference;
         }
 
-        $target = max(0, $reference) + $interval;
-
-        if ($interval < self::DUE_ROUNDING_KM) {
-            return $target;
-        }
-
-        return (intdiv($target - 1, self::DUE_ROUNDING_KM) + 1) * self::DUE_ROUNDING_KM;
+        return max(0, $reference) + $interval;
     }
 
     /**

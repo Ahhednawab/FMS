@@ -365,6 +365,11 @@
 
         // Show the auto-calculated next-due / upcoming-alert mileages for each
         // selected item while the record is being entered.
+        //
+        // The arithmetic here - mileage plus a full interval - is the same as
+        // VehicleMaintenanceScheduleService::nextDueFrom(). What this panel
+        // shows while the record is being entered is exactly what the alert
+        // will use afterwards, so the two can never disagree.
         function updatePredictivePreview() {
             const $row = $('#predictive-preview-row');
 
