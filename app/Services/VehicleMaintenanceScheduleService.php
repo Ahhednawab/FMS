@@ -19,12 +19,30 @@ use Illuminate\Support\Collection;
  *   Due Mileage      = last service mileage + configured interval
  *   Upcoming Mileage = Due Mileage - 200 KM
  *
- * Vehicles with no maintenance history start monitoring from their current
- * mileage; vehicles with history always continue from the latest completed
- * predictive maintenance for each item.
+ * An item that has never been serviced is counted from the vehicle's opening
+ * reading - the first reading the system recorded for it - so it still falls
+ * due once the vehicle has run a full interval here. An item with history
+ * always continues from its latest completed predictive maintenance.
  */
 class VehicleMaintenanceScheduleService
 {
+    /**
+     * More driving than this in a day is not driving - the earlier reading was
+     * a placeholder. The fleet's own record is 395 KM in a day, out of some
+     * 70,000 entries, so there is a wide margin on both sides.
+     */
+    public const IMPLAUSIBLE_KM_PER_DAY = 1000;
+
+    /**
+     * Opening readings already looked up, by vehicle id.
+     *
+     * A vehicle's first reading does not change once it has one, and every
+     * lookup scans the mileage table, so each is fetched once.
+     *
+     * @var array<int, int>
+     */
+    private array $openingMileage = [];
+
     /**
      * Predefined predictive maintenance item names.
      *
@@ -80,15 +98,106 @@ class VehicleMaintenanceScheduleService
     }
 
     /**
+     * The vehicle's opening reading: where its recorded history starts, or
+     * null when it has no reading yet.
+     *
+     * This is where counting starts for an item that has never been serviced.
+     * A vehicle that joined at 10,450 KM has, as far as the system knows, run
+     * nothing yet - at 10,460 it has run 10 KM, and a 5,000 KM item first
+     * falls due at 15,450.
+     */
+    public function openingMileage(int $vehicleId): ?int
+    {
+        if (isset($this->openingMileage[$vehicleId])) {
+            return $this->openingMileage[$vehicleId];
+        }
+
+        $readings = DailyMileageReport::where('vehicle_id', $vehicleId)
+            ->where('is_active', 1)
+            ->where('current_km', '>', 0)
+            ->orderBy('report_date')
+            ->orderBy('id')
+            ->get(['report_date', 'previous_km', 'current_km'])
+            ->map(fn ($row) => [(string) $row->report_date, (int) $row->previous_km, (int) $row->current_km])
+            ->all();
+
+        $opening = $this->openingFromReadings($readings);
+
+        if ($opening !== null) {
+            // A missing one is not remembered - the first reading may be
+            // entered at any moment.
+            $this->openingMileage[$vehicleId] = $opening;
+        }
+
+        return $opening;
+    }
+
+    /**
+     * Find the opening reading in a vehicle's mileage entries, oldest first.
+     *
+     * It is the first real reading, and three things in the data are not one:
+     *
+     *  - A reading of 0. That is what gets typed for a vehicle that is parked
+     *    and has no reading yet.
+     *
+     *  - The previous reading on the very first entry, when it is 0. There was
+     *    no earlier day to carry a reading over from. Trusting it would say a
+     *    vehicle that joined at 10,450 KM had already run 10,450 KM here, and
+     *    every item on it would fall due at once.
+     *
+     *  - A placeholder. AAHZ-088 was entered at 1 KM for five days before its
+     *    real odometer, 17,735, was typed in. Nothing drives 17,734 KM in a
+     *    day, so its history really starts at 17,735. Any jump beyond
+     *    IMPLAUSIBLE_KM_PER_DAY moves the start to the reading after it.
+     *
+     * A reading that later drops below the start pulls the start down with
+     * it, so the start is never above a reading the vehicle is known to have
+     * had.
+     *
+     * @param  array<int, array{0: string, 1: int, 2: int}>  $readings  [date, previous KM, current KM]
+     */
+    public function openingFromReadings(array $readings): ?int
+    {
+        $opening = null;
+        $last = 0;
+        $lastTime = 0;
+
+        foreach ($readings as [$date, $previous, $current]) {
+            if ($current <= 0) {
+                continue;
+            }
+
+            $time = (int) strtotime($date);
+
+            if ($opening === null) {
+                $opening = $previous > 0 ? $previous : $current;
+                $last = $opening;
+                $lastTime = $time;
+            }
+
+            $days = max(1, (int) round(($time - $lastTime) / 86400));
+
+            if ($current - $last > self::IMPLAUSIBLE_KM_PER_DAY * $days || $current < $opening) {
+                $opening = $current;
+            }
+
+            $last = $current;
+            $lastTime = $time;
+        }
+
+        return $opening;
+    }
+
+    /**
      * Ensure a schedule (baseline) row exists for every predefined item that
      * has a configured interval for this vehicle's make + model.
      *
      * A new row is seeded only once — from the latest completed predictive
-     * maintenance if one exists, otherwise from the vehicle's current mileage.
+     * maintenance if one exists, otherwise from the vehicle's opening reading.
      * Existing rows keep their baseline; only the interval / due mileage are
      * refreshed when the configuration changes.
      */
-    public function syncVehicle(Vehicle $vehicle, ?int $currentKm = null): void
+    public function syncVehicle(Vehicle $vehicle): void
     {
         $config = VehicleMaintenanceConfiguration::forVehicle($vehicle->make, $vehicle->model);
 
@@ -100,8 +209,6 @@ class VehicleMaintenanceScheduleService
 
             return;
         }
-
-        $currentKm = $currentKm ?? $this->currentMileage($vehicle->id);
 
         $existing = VehicleMaintenanceSchedule::where('vehicle_id', $vehicle->id)
             ->get()
@@ -141,7 +248,7 @@ class VehicleMaintenanceScheduleService
                 continue;
             }
 
-            [$baseline, $lastDate] = $this->baselineFor($vehicle->id, $item, $currentKm);
+            [$baseline, $lastDate] = $this->baselineFor($vehicle->id, $item);
 
             if ($baseline === null) {
                 continue; // no basis to start monitoring yet
@@ -310,23 +417,23 @@ class VehicleMaintenanceScheduleService
 
             $due = (int) $schedule->next_due_km;
             $alertBefore = (int) ($schedule->alert_before_km ?: VehicleMaintenanceConfiguration::UPCOMING_ALERT_KM);
-            $upcoming = $due - $alertBefore;
+            $stage = $this->alertStage($current, $due, $alertBefore);
 
-            if ($current >= $due) {
-                $stage = 'due';
+            if ($stage === null) {
+                continue;
+            }
+
+            if ($stage === 'due') {
                 $title = 'Maintenance Due';
                 $remaining = 0;
                 $message = "Vehicle {$vehicle->vehicle_no} has reached its {$schedule->maintenance_item} maintenance interval "
                     . "(due at " . number_format($due) . " KM, current " . number_format($current) . " KM). "
                     . "Please perform maintenance immediately.";
-            } elseif ($current >= $upcoming) {
-                $stage = 'upcoming';
+            } else {
                 $title = 'Upcoming Maintenance';
                 $remaining = $due - $current;
                 $message = "Vehicle {$vehicle->vehicle_no} is approaching its {$schedule->maintenance_item} service. "
                     . "Maintenance is due in " . number_format($remaining) . " KM (at " . number_format($due) . " KM).";
-            } else {
-                continue;
             }
 
             $alerts->push([
@@ -355,6 +462,26 @@ class VehicleMaintenanceScheduleService
         return $alerts
             ->sortBy(fn ($alert) => ($alert['stage'] === 'due' ? 0 : 10_000_000) + $alert['remaining_km'])
             ->values();
+    }
+
+    /**
+     * Which alert a reading puts an item in: 'due', 'upcoming', or null when
+     * it is not close yet.
+     *
+     * The dashboard and the resync dry run both ask here, so the number of
+     * alerts the dry run promises is the number the dashboard then shows.
+     */
+    public function alertStage(?int $current, int $due, int $alertBefore): ?string
+    {
+        if ($current === null) {
+            return null;
+        }
+
+        if ($current >= $due) {
+            return 'due';
+        }
+
+        return $current >= $due - $alertBefore ? 'upcoming' : null;
     }
 
     /**
@@ -389,12 +516,23 @@ class VehicleMaintenanceScheduleService
     }
 
     /**
-     * Resolve the starting baseline (last service KM + date) for a fresh
-     * schedule row: latest predictive maintenance if any, else current mileage.
+     * Where counting starts for an item on a vehicle (reading + service date).
+     *
+     * The latest predictive service, if there has been one. Otherwise the
+     * vehicle's opening reading with no date, so an item nobody has serviced
+     * yet still falls due once the vehicle has run a full interval since it
+     * joined. That first alert is the reason to monitor the item at all.
+     *
+     * It used to start from whatever the vehicle read on the day the row was
+     * created - the day the configuration was saved, or the alert list was
+     * next opened. JZ-8960 joined at 41,235 KM and has never had its Fuel
+     * Filter (Large) changed, but its row was created at 57,431, so the
+     * 20,000 KM item was not due until 77,431 and the first alert never came.
+     * Counted from the opening reading it is due at 61,235.
      *
      * @return array{0: int|null, 1: \Illuminate\Support\Carbon|string|null}
      */
-    private function baselineFor(int $vehicleId, string $item, ?int $currentKm): array
+    public function baselineFor(int $vehicleId, string $item): array
     {
         $lastMaint = $this->latestPredictiveMaintenanceFor($vehicleId, $item);
 
@@ -402,11 +540,7 @@ class VehicleMaintenanceScheduleService
             return [(int) $lastMaint->odometer_reading, $lastMaint->service_date];
         }
 
-        if ($currentKm !== null) {
-            return [$currentKm, null];
-        }
-
-        return [null, null];
+        return [$this->openingMileage($vehicleId), null];
     }
 
     /**
